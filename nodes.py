@@ -2,6 +2,7 @@ import logging
 import sys
 import weakref
 from collections import Counter
+from contextlib import contextmanager
 from contextvars import ContextVar
 from types import MethodType
 
@@ -18,15 +19,17 @@ import comfy.supported_models
 import comfy.utils
 
 
-NODE_VERSION = "2.0.14"
+NODE_VERSION = "2.0.16"
 PATCH_FLAG = "star7_minimax_h3_fp16_exact_fix"
 PATCH_MODE = "star7_minimax_h3_fp16_mode"
 TE_RUNTIME_KEY = "te_speed_minimax_h3_runtime"
 TE_BOUNDARY_WRAPPER_KEY = "star7_minimax_h3_fp16_commercial_te_boundary"
+AIMDO_GUARD_WRAPPER_KEY = "star7_minimax_h3_fp16_aimdo_compiler_guard"
 K_OUT_PROJ = 64.0
 K_FC2 = 256.0
 
 _te_logged_runtime = ContextVar("star7_h3_fp16_te_logged_runtime", default=None)
+_aimdo_logged = ContextVar("star7_h3_fp16_aimdo_logged", default=False)
 
 _PROCESS_WIDE_CONFLICT_MARKERS = (
     "comfyui-minimax-h3-turing",
@@ -204,13 +207,71 @@ def _commercial_te_runtime(transformer_options):
     return transformer_options.get(TE_RUNTIME_KEY)
 
 
+def _disabled_malloc_graph(_device):
+    return False
+
+
+@contextmanager
+def _aimdo_compiler_guard():
+    """Temporarily bypass aimdo's malloc_graph compiler for patched H3 forward passes."""
+    model_prefetch = None
+    prev_malloc_graph_enabled = None
+    has_malloc_graph_enabled = False
+    cli_args = None
+    prev_disable_comfy_compiler = None
+    has_disable_comfy_compiler = False
+
+    try:
+        import comfy.model_prefetch as model_prefetch_mod
+    except ImportError:
+        model_prefetch_mod = None
+
+    if model_prefetch_mod is not None and hasattr(model_prefetch_mod, "malloc_graph_enabled"):
+        model_prefetch = model_prefetch_mod
+        prev_malloc_graph_enabled = model_prefetch.malloc_graph_enabled
+        has_malloc_graph_enabled = True
+        model_prefetch.malloc_graph_enabled = _disabled_malloc_graph
+
+    try:
+        import comfy.cli_args as cli_args_mod
+        cli_args = getattr(cli_args_mod, "args", None)
+    except ImportError:
+        cli_args = None
+
+    if cli_args is not None and hasattr(cli_args, "disable_comfy_compiler"):
+        prev_disable_comfy_compiler = cli_args.disable_comfy_compiler
+        has_disable_comfy_compiler = True
+        cli_args.disable_comfy_compiler = True
+
+    if (has_malloc_graph_enabled or has_disable_comfy_compiler) and not _aimdo_logged.get():
+        logging.info(
+            "[Star7 H3 FP16] Aimdo memory compiler bypassed for patched MiniMax H3 forward pass"
+        )
+        _aimdo_logged.set(True)
+
+    try:
+        yield
+    finally:
+        if has_disable_comfy_compiler:
+            cli_args.disable_comfy_compiler = prev_disable_comfy_compiler
+        if has_malloc_graph_enabled:
+            model_prefetch.malloc_graph_enabled = prev_malloc_graph_enabled
+
+
+def _aimdo_compiler_guard_wrapper(executor, *args, **kwargs):
+    """Bypass aimdo malloc_graph compilation during patched H3 model application."""
+    with _aimdo_compiler_guard():
+        return executor(*args, **kwargs)
+
+
 def _commercial_te_boundary_wrapper(
     executor, x, timestep, context, transformer_options={}, *args, **kwargs
 ):
     """Protect H3's TE-facing packed residual carrier without changing compute ops."""
     runtime = _commercial_te_runtime(transformer_options)
     if runtime is None or not isinstance(context, torch.Tensor):
-        return executor(x, timestep, context, transformer_options, *args, **kwargs)
+        with _aimdo_compiler_guard():
+            return executor(x, timestep, context, transformer_options, *args, **kwargs)
 
     protected_context = context.to(dtype=torch.float32)
     runtime_id = id(runtime)
@@ -221,8 +282,30 @@ def _commercial_te_boundary_wrapper(
         )
         _te_logged_runtime.set(runtime_id)
 
-    return executor(
-        x, timestep, protected_context, transformer_options, *args, **kwargs
+    with _aimdo_compiler_guard():
+        return executor(
+            x, timestep, protected_context, transformer_options, *args, **kwargs
+        )
+
+
+def _install_aimdo_compiler_guard(patched):
+    wrapper_type = getattr(
+        comfy.patcher_extension.WrappersMP, "APPLY_MODEL", None
+    )
+    if wrapper_type is None:
+        return
+    transformer_options = patched.model_options.setdefault("transformer_options", {})
+    installed = (
+        transformer_options.get("wrappers", {})
+        .get(wrapper_type, {})
+        .get(AIMDO_GUARD_WRAPPER_KEY, [])
+    )
+    if installed:
+        return
+    patched.add_wrapper_with_key(
+        wrapper_type,
+        AIMDO_GUARD_WRAPPER_KEY,
+        _aimdo_compiler_guard_wrapper,
     )
 
 
@@ -291,6 +374,7 @@ def _patch_h3_model(model, loader_native=False):
 
     transformer_options = patched.model_options.setdefault("transformer_options", {})
     _install_commercial_te_boundary(patched)
+    _install_aimdo_compiler_guard(patched)
     if transformer_options.get(PATCH_FLAG):
         logging.info("[Star7 H3 FP16] Patch is already present; skipping duplicate.")
         return patched

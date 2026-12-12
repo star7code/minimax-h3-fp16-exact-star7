@@ -534,6 +534,72 @@ def test_normalize_restores_unprefixed_legacy_quants_after_prefix_removal():
     }
 
 
+def test_aimdo_compiler_guard_bypasses_and_restores_on_exit_and_error():
+    module = load_nodes()
+
+    def original_malloc_graph_enabled(_device):
+        return True
+
+    fake_prefetch = types.ModuleType("comfy.model_prefetch")
+    fake_prefetch.malloc_graph_enabled = original_malloc_graph_enabled
+    fake_cli_args = types.ModuleType("comfy.cli_args")
+    fake_cli_args.args = SimpleNamespace(disable_comfy_compiler=False)
+
+    with mock.patch.dict(
+        sys.modules,
+        {
+            "comfy.model_prefetch": fake_prefetch,
+            "comfy.cli_args": fake_cli_args,
+        },
+    ):
+        observed = {}
+
+        def executor(*_args, **_kwargs):
+            observed["malloc_graph"] = fake_prefetch.malloc_graph_enabled("cuda:0")
+            observed["disable_compiler"] = fake_cli_args.args.disable_comfy_compiler
+            return "ok"
+
+        assert module._aimdo_compiler_guard_wrapper(executor) == "ok"
+        assert observed == {"malloc_graph": False, "disable_compiler": True}
+        assert fake_prefetch.malloc_graph_enabled is original_malloc_graph_enabled
+        assert fake_cli_args.args.disable_comfy_compiler is False
+
+        def failing_executor(*_args, **_kwargs):
+            assert fake_prefetch.malloc_graph_enabled("cuda:0") is False
+            assert fake_cli_args.args.disable_comfy_compiler is True
+            raise ValueError("boom")
+
+        try:
+            module._commercial_te_boundary_wrapper(
+                failing_executor, None, None, None, {}
+            )
+            raise AssertionError("Expected ValueError")
+        except ValueError:
+            pass
+
+        assert fake_prefetch.malloc_graph_enabled is original_malloc_graph_enabled
+        assert fake_cli_args.args.disable_comfy_compiler is False
+
+
+def test_aimdo_compiler_guard_wrapper_installed_on_apply_model():
+    module = load_nodes()
+    apply_model_key = getattr(
+        module.comfy.patcher_extension.WrappersMP, "APPLY_MODEL", None
+    )
+    if apply_model_key is None:
+        return
+    patcher, _diffusion = make_h3_patcher(module)
+    patched = apply_node(module, patcher)
+    wrappers = patched.model_options["transformer_options"]["wrappers"][apply_model_key]
+    assert list(wrappers) == [module.AIMDO_GUARD_WRAPPER_KEY]
+    reapplied = apply_node(module, patched)
+    assert len(
+        reapplied.model_options["transformer_options"]["wrappers"][apply_model_key][
+            module.AIMDO_GUARD_WRAPPER_KEY
+        ]
+    ) == 1
+
+
 if __name__ == "__main__":
     test_turing_process_patch_is_neutralized_before_star7_install()
     test_turing_instance_forward_wrapper_is_unwrapped()
@@ -551,4 +617,6 @@ if __name__ == "__main__":
     test_model_detection_strips_diffusion_prefix()
     test_normalize_keeps_embedded_quantization_configs()
     test_normalize_restores_unprefixed_legacy_quants_after_prefix_removal()
+    test_aimdo_compiler_guard_bypasses_and_restores_on_exit_and_error()
+    test_aimdo_compiler_guard_wrapper_installed_on_apply_model()
     print("MiniMax H3 FP16 Exact Fix - Star7 tests passed")
