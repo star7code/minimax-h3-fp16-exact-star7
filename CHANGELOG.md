@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.0.16 - 2026-12-11
+
+- Bypass `comfy_aimdo`'s `malloc_graph` memory compiler (`comfy.model_prefetch.malloc_graph_enabled` and `comfy.cli_args.args.disable_comfy_compiler`) strictly during patched MiniMax H3 forward passes (`APPLY_MODEL` and `DIFFUSION_MODEL` wrappers), restoring original settings in `finally` so other models and DynamicVRAM remain unaffected.
+- Fixes `RuntimeError: aimdo memory compile error` in `prefetch_queue_pop` -> `malloc_graph.iterate` on ComfyUI 0.43.0+ with `comfy-aimdo` 0.6.0+.
+
 ## 2.0.15 - 2026-09-18
 
 - Replace Chinese and English examples with the 0919 workflow and this project's MiniMaxH3FP16LoaderStar7 loader.
